@@ -10,6 +10,8 @@
 #include <optional>
 #include <string>
 
+class CKey;
+
 namespace interfaces {
 class Wallet;
 } // namespace interfaces
@@ -43,7 +45,8 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateService(
     node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateServiceRequest& request);
 
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateRegistrar(
-    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateRegistrarRequest& request);
+    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateRegistrarRequest& request,
+    const CKey* external_owner_key = nullptr);
 
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> Revoke(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                       const interfaces::ProviderRevokeRequest& request);

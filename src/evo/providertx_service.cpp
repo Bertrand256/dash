@@ -16,6 +16,7 @@
 #include <evo/specialtx.h>
 #include <evo/specialtxman.h>
 #include <interfaces/wallet.h>
+#include <key.h>
 #include <key_io.h>
 #include <node/context.h>
 #include <node/transaction.h>
@@ -334,11 +335,14 @@ void UpdateInputsHash(const CMutableTransaction& tx, Payload& payload)
 
 template <typename Payload>
 std::optional<ProviderTxError> SignPayload(const CMutableTransaction& tx, Payload& payload, const CKeyID& key_id,
-                                           Wallet& wallet)
+                                           Wallet& wallet, const CKey* external_key = nullptr)
 {
     UpdateInputsHash(tx, payload);
     payload.vchSig.clear();
-    if (!wallet.signSpecialTxPayload(::SerializeHash(payload), key_id, payload.vchSig)) {
+    const uint256 hash{::SerializeHash(payload)};
+    const bool signed_payload{external_key ? external_key->SignCompact(hash, payload.vchSig)
+                                           : wallet.signSpecialTxPayload(hash, key_id, payload.vchSig)};
+    if (!signed_payload) {
         return Error(ProviderTxErrorCode::INTERNAL_ERROR, "failed to sign special tx");
     }
     return std::nullopt;
@@ -987,7 +991,8 @@ ProviderTxResult<ProviderTxSubmission> UpdateService(node::NodeContext& node, Wa
 }
 
 ProviderTxResult<ProviderTxSubmission> UpdateRegistrar(node::NodeContext& node, Wallet& wallet,
-                                                       const ProviderUpdateRegistrarRequest& request)
+                                                       const ProviderUpdateRegistrarRequest& request,
+                                                       const CKey* external_owner_key)
 {
     if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
     const ChainSnapshot chain_snapshot{
@@ -1057,12 +1062,21 @@ ProviderTxResult<ProviderTxSubmission> UpdateRegistrar(node::NodeContext& node, 
     }
     payload.scriptPayout = payload.payouts.front().scriptPayout;
 
-    if (!wallet.isSpendable(GetScriptForDestination(PKHash{dmn->pdmnState->keyIDOwner}))) {
+    const CKeyID& owner_key_id{dmn->pdmnState->keyIDOwner};
+    const PKHash owner_address{owner_key_id};
+    const bool wallet_has_owner_key{wallet.isSpendable(GetScriptForDestination(owner_address))};
+    const CKey* signing_key{wallet_has_owner_key ? nullptr : external_owner_key};
+    if (signing_key) {
+        if (!signing_key->IsValid() || signing_key->GetPubKey().GetID() != owner_key_id) {
+            return Error(ProviderTxErrorCode::INVALID_ADDRESS_OR_KEY,
+                         "The owner private key does not match the masternode owner address");
+        }
+    } else if (!wallet_has_owner_key) {
         // Wallet-side condition, but CONSENSUS_REJECTED is used deliberately so the
         // RPC layer keeps throwing the legacy error code -1 for this failure.
         return Error(ProviderTxErrorCode::CONSENSUS_REJECTED,
                      strprintf("Private key for owner address %s not found in your wallet",
-                               EncodeDestination(PKHash{dmn->pdmnState->keyIDOwner})));
+                               EncodeDestination(owner_address)));
     }
 
     CMutableTransaction tx;
@@ -1072,7 +1086,7 @@ ProviderTxResult<ProviderTxSubmission> UpdateRegistrar(node::NodeContext& node, 
     auto funded_result{Fund(wallet, std::move(tx), payload, request.fee_source.value_or(payout_destination))};
     if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
     tx = std::get<CMutableTransaction>(std::move(funded_result));
-    if (auto error{SignPayload(tx, payload, dmn->pdmnState->keyIDOwner, wallet)}) return *error;
+    if (auto error{SignPayload(tx, payload, owner_key_id, wallet, signing_key)}) return *error;
     SetTxPayload(tx, payload);
     return Finish(node, wallet, tx, request.submit);
 }

@@ -17,6 +17,8 @@
 #include <evo/specialtxman.h>
 #include <index/txindex.h>
 #include <interfaces/wallet.h>
+#include <key.h>
+#include <key_io.h>
 #include <llmq/context.h>
 #include <masternode/meta.h>
 #include <node/context.h>
@@ -181,6 +183,11 @@ static RPCArg GetRpcArg(const std::string& strParamName)
                 "The Dash address to use for payee updates and proposal voting.\n"
                 "The corresponding private key does not have to be known by your wallet.\n"
                 "The address must be unused and must differ from the collateralAddress."}
+        },
+        {"ownerPrivateKey",
+            {"ownerPrivateKey", RPCArg::Type::STR, RPCArg::Optional::OMITTED,
+                "The masternode owner's private key in WIF format, used to sign the update when the wallet "
+                "does not have the owner key. Omit or pass an empty string to use the wallet key."}
         },
         {"payoutAddress_register",
             {"payoutAddress", RPCArg::Type::ARR, RPCArg::Optional::NO,
@@ -1118,7 +1125,7 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
         rpc_full_name,
         "\nCreates and sends a ProUpRegTx to the network. This will update the operator key, voting key and payout\n"
         "address of the masternode specified by \"proTxHash\".\n"
-        "The owner key of the masternode must be known to your wallet.\n" +
+        "Provide the masternode owner key through the wallet or the \"ownerPrivateKey\" argument.\n" +
             std::string(specific_legacy_bls_scheme ? "\nDEPRECATED: May be removed in a future version, pass config "
                                                      "option -deprecatedrpc=legacy_mn to use RPC\n"
                                                    : "") +
@@ -1130,6 +1137,7 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
             GetRpcArg("payoutAddress_update"),
             GetRpcArg("feeSourceAddress"),
             GetRpcArg("submit"),
+            GetRpcArg("ownerPrivateKey"),
         },
         {
             RPCResult{"if \"submit\" is not set or set to true", RPCResult::Type::STR_HEX, "txid", "The transaction id"},
@@ -1171,9 +1179,18 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
                 typed_request.submit = ParseBoolV(request.params[5], "submit");
             }
 
+            std::optional<CKey> owner_key;
+            const auto& owner_key_param{request.params[6]};
+            if (!owner_key_param.isNull() && !owner_key_param.get_str().empty()) {
+                owner_key = DecodeSecret(owner_key_param.get_str());
+                if (!owner_key->IsValid()) {
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid owner private key encoding");
+                }
+            }
+
             auto wallet_interface{MakeWalletInterface(node, wallet)};
-            return SubmissionToString(
-                UnwrapOrThrow(evo::provider::UpdateRegistrar(node, *wallet_interface, typed_request)));
+            return SubmissionToString(UnwrapOrThrow(evo::provider::UpdateRegistrar(
+                node, *wallet_interface, typed_request, owner_key ? &*owner_key : nullptr)));
         },
     };
 }
