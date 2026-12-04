@@ -16,6 +16,7 @@
 #include <evo/specialtxman.h>
 #include <index/txindex.h>
 #include <llmq/context.h>
+#include <messagesigner.h>
 #include <masternode/meta.h>
 #include <node/context.h>
 #include <rpc/evo_util.h>
@@ -143,6 +144,11 @@ static RPCArg GetRpcArg(const std::string& strParamName)
                 "The Dash address to use for payee updates and proposal voting.\n"
                 "The corresponding private key does not have to be known by your wallet.\n"
                 "The address must be unused and must differ from the collateralAddress."}
+        },
+        {"ownerPrivateKey",
+                {"ownerPrivateKey", RPCArg::Type::STR, RPCArg::Optional::NO,
+                        "The owner private key, used to perform operations related to\n"
+                        " the \"protx update_registrar\" calls from a \"public RPC\" node on behalf of the end user."}
         },
         {"payoutAddress_register",
             {"payoutAddress", RPCArg::Type::STR, RPCArg::Optional::NO,
@@ -335,6 +341,18 @@ static void SignSpecialTxPayloadByHash(const CMutableTransaction& tx, SpecialTxP
 
     const uint256 hash = ::SerializeHash(payload);
     if (!wallet.SignSpecialTxPayload(hash, keyID, payload.vchSig)) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to sign special tx");
+    }
+}
+
+template<typename SpecialTxPayload>
+static void SignSpecialTxPayloadByHash(const CMutableTransaction& tx, SpecialTxPayload& payload, const CKey& key)
+{
+    UpdateSpecialTxInputsHash(tx, payload);
+    payload.vchSig.clear();
+
+    uint256 hash = ::SerializeHash(payload);
+    if (!CHashSigner::SignHash(hash, key, payload.vchSig)) {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to sign special tx");
     }
 }
@@ -1109,6 +1127,7 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
             GetRpcArg("payoutAddress_update"),
             GetRpcArg("feeSourceAddress"),
             GetRpcArg("submit"),
+            GetRpcArg("ownerPrivateKey"),
         },
         {
             RPCResult{"if \"submit\" is not set or set to true",
@@ -1174,11 +1193,24 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
         ptx.scriptPayout = GetScriptForDestination(payoutDest);
     }
 
+    CKey keyOwner;
+    bool externalOwnerKey = false;
     {
         const auto pkhash{PKHash(dmn->pdmnState->keyIDOwner)};
         LOCK(wallet->cs_wallet);
         if (wallet->IsMine(GetScriptForDestination(pkhash)) != isminetype::ISMINE_SPENDABLE) {
-            throw std::runtime_error(strprintf("Private key for owner address %s not found in your wallet", EncodeDestination(pkhash)));
+            if(request.params.size() == 7 && request.params[6].get_str() != "") {
+                keyOwner = DecodeSecret(request.params[6].get_str());
+                if (!keyOwner.IsValid())
+                    throw std::runtime_error(strprintf("Invalid owner private key encoding"));
+
+                CPubKey pubkeyOwner = keyOwner.GetPubKey();
+                if(pubkeyOwner.GetID() != dmn->pdmnState->keyIDOwner)
+                    throw std::runtime_error(strprintf("The owner private key passed as an argument does not match the owner address associated with the ProRegTx transaction."));
+                externalOwnerKey = true;
+            }
+            else
+                throw std::runtime_error(strprintf("Private key for owner address %s not found in your wallet", EncodeDestination(pkhash)));
         }
     }
 
@@ -1202,7 +1234,11 @@ static RPCHelpMan protx_update_registrar_wrapper(const bool specific_legacy_bls_
     }
 
     FundSpecialTx(*wallet, tx, ptx, feeSourceDest);
-    SignSpecialTxPayloadByHash(tx, ptx, dmn->pdmnState->keyIDOwner, *wallet);
+
+    if(externalOwnerKey)
+        SignSpecialTxPayloadByHash(tx, ptx, keyOwner);
+    else
+        SignSpecialTxPayloadByHash(tx, ptx, dmn->pdmnState->keyIDOwner, *wallet);
     SetTxPayload(tx, ptx);
 
     return SignAndSendSpecialTx(request, chain_helper, chainman, tx, fSubmit);
